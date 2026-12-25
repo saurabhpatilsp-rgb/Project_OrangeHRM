@@ -1,0 +1,26 @@
+# Version control and IDE files
+.git/
+.gitignore
+.idea/
+*.iml
+.vscode/
+.settings/
+.classpath
+.project
+
+# Build outputs and generated artifacts
+target/
+test-output/
+reports/
+screenshots/
+traces/
+storageState.json
+
+# CI/Docker files (not needed inside the image)
+Dockerfile
+.dockerignore
+Jenkinsfile
+
+# OS files
+.DS_Store
+Thumbs.db

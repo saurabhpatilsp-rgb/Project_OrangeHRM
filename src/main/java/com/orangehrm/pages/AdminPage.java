@@ -223,7 +223,7 @@ public class AdminPage {
     private static Predicate<Response> apiGetMatcher(String substring) {
         return r -> r.url().contains(substring)
                 && "GET".equals(r.request().method())
-                && r.status() == 200;
+                && (r.status() == 200 || r.status() == 304);
     }
 
     public static Pattern exactTextPattern(String text) {
@@ -285,7 +285,7 @@ public class AdminPage {
                 if (apiSubstring != null) {
                     try {
                         tab.waitForResponse(
-                                apiGetMatcher(apiSubstring),
+                                r -> apiGetMatcher(apiSubstring).test(r) || r.url().contains("/auth/login"),
                                 new Page.WaitForResponseOptions().setTimeout(defaultTimeoutMs()),
                                 () -> tab.navigate(targetUrl, navOptions));
                     } catch (Exception e) {
@@ -488,14 +488,14 @@ public class AdminPage {
         if (currentUrl.contains(ADMIN_USERS_PATH)) {
             tab.waitForResponse(
                     r -> "GET".equals(r.request().method())
-                            && r.status() == 200
+                            && (r.status() == 200 || r.status() == 304)
                             && matchesActiveSystemUsersFilters(r.url()),
                     new Page.WaitForResponseOptions().setTimeout(timeoutMs),
                     searchButton::click);
         } else if (currentUrl.contains(LOCATIONS_PATH)) {
             tab.waitForResponse(
                     r -> "GET".equals(r.request().method())
-                            && r.status() == 200
+                            && (r.status() == 200 || r.status() == 304)
                             && matchesActiveLocationsFilters(r.url()),
                     new Page.WaitForResponseOptions().setTimeout(timeoutMs),
                     searchButton::click);
@@ -519,14 +519,14 @@ public class AdminPage {
         if (currentUrl.contains(ADMIN_USERS_PATH)) {
             tab.waitForResponse(
                     r -> "GET".equals(r.request().method())
-                            && r.status() == 200
+                            && (r.status() == 200 || r.status() == 304)
                             && matchesUnfilteredSystemUsers(r.url()),
                     new Page.WaitForResponseOptions().setTimeout(timeoutMs),
                     resetButton::click);
         } else if (currentUrl.contains(LOCATIONS_PATH)) {
             tab.waitForResponse(
                     r -> "GET".equals(r.request().method())
-                            && r.status() == 200
+                            && (r.status() == 200 || r.status() == 304)
                             && matchesUnfilteredLocations(r.url()),
                     new Page.WaitForResponseOptions().setTimeout(timeoutMs),
                     resetButton::click);
@@ -636,6 +636,7 @@ public class AdminPage {
 
     public void deleteUserByUsername(String username) {
         getUserRowByUsername(username).locator("button:has(i.bi-trash)").click();
+        deleteDialog.waitFor();
         confirmDeleteButton.click();
     }
 
@@ -686,11 +687,10 @@ public class AdminPage {
 
     public void dismissToasts() {
         try {
-            Locator closeButtons = tab.locator(".oxd-toast-close");
-            while (closeButtons.count() > 0 && closeButtons.first().isVisible()) {
-                closeButtons.first().click();
-            }
+            // Execute atomically in the browser so auto-dismissing toasts cannot stall click() for timeout.ms
+            tab.evaluate("() => document.querySelectorAll('.oxd-toast-close').forEach(btn => btn.click())");
         } catch (Exception ignored) {
+            // Toast may disappear or page may be transitioning.
         }
     }
 

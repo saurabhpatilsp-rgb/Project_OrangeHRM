@@ -77,9 +77,39 @@ public class AdminTest {
     }
 
     private void assertAdminUsersPageReady() {
-        assertThat(getPage()).hasURL(Pattern.compile(".*/admin/viewSystemUsers"), urlWait());
-        assertThat(adminPage.getSystemUsersHeading()).isVisible(visibleWait());
-        assertThat(adminPage.getAddButton()).isVisible(visibleWait());
+        assertAdminUsersPageReady(DEFAULT_TIMEOUT_MS);
+    }
+
+    private void assertAdminUsersPageReady(double timeoutMs) {
+        assertThat(getPage()).hasURL(Pattern.compile(".*/admin/viewSystemUsers"),
+                new PageAssertions.HasURLOptions().setTimeout(timeoutMs));
+        LocatorAssertions.IsVisibleOptions visible = new LocatorAssertions.IsVisibleOptions().setTimeout(timeoutMs);
+        assertThat(adminPage.getSystemUsersHeading()).isVisible(visible);
+        assertThat(adminPage.getAddButton()).isVisible(visible);
+    }
+
+    private List<String> waitForColumnValuesMatch(int columnIndex, String expectedValue) {
+        long deadline = System.currentTimeMillis() + (long) DEFAULT_TIMEOUT_MS;
+        List<String> values;
+        while (true) {
+            values = adminPage.getColumnValues(columnIndex);
+            if (!values.isEmpty() && values.stream().allMatch(expectedValue::equals)) {
+                return values;
+            }
+            if (System.currentTimeMillis() >= deadline) {
+                return values;
+            }
+            getPage().waitForTimeout(200);
+        }
+    }
+
+    private void loginToDashboard() {
+        LoginPage loginPage = new LoginPage(getPage());
+        // Wait for OrangeHRM Vue SPA login form to finish mounting after slow initial JS/i18n loads
+        getPage().getByPlaceholder("Username").waitFor(new Locator.WaitForOptions().setTimeout(NAV_TIMEOUT_MS));
+        loginPage.login(DEFAULT_USERNAME, DEFAULT_PASSWORD);
+        assertThat(getPage()).hasURL(Pattern.compile(".*/dashboard/index"),
+                new PageAssertions.HasURLOptions().setTimeout(NAV_TIMEOUT_MS));
     }
 
     private void deleteTempUserSafely(String username) {
@@ -117,18 +147,40 @@ public class AdminTest {
     public void setUpClass() {
         page = PlaywrightFactory.initPage();
         page.setDefaultTimeout(DEFAULT_TIMEOUT_MS);
-
-        LoginPage loginPage = new LoginPage(getPage());
-        // Wait for OrangeHRM Vue SPA login form to finish mounting after slow initial JS/i18n loads
-        getPage().getByPlaceholder("Username").waitFor(new Locator.WaitForOptions().setTimeout(NAV_TIMEOUT_MS));
-        loginPage.login(DEFAULT_USERNAME, DEFAULT_PASSWORD);
-        assertThat(getPage()).hasURL(Pattern.compile(".*/dashboard/index"),
-                new PageAssertions.HasURLOptions().setTimeout(NAV_TIMEOUT_MS));
-
         adminPage = new AdminPage(getPage());
-        adminPage.navigateFromMenu();
-        assertAdminUsersPageReady();
-        onFreshAdminPage = true;
+
+        int maxAttempts = 2;
+        for (int attempt = 1; attempt <= maxAttempts; attempt++) {
+            try {
+                String currentUrl = getPage().url();
+                if (currentUrl == null || currentUrl.startsWith("chrome-error://")
+                        || (!currentUrl.contains("/auth/login") && !currentUrl.contains("/dashboard/index")
+                                && !currentUrl.contains("/admin/viewSystemUsers"))) {
+                    getPage().navigate(ConfigReader.get("base.url"),
+                            new Page.NavigateOptions()
+                                    .setWaitUntil(WaitUntilState.DOMCONTENTLOADED)
+                                    .setTimeout(NAV_TIMEOUT_MS));
+                    currentUrl = getPage().url();
+                }
+                if (currentUrl.contains("/auth/login")) {
+                    loginToDashboard();
+                    currentUrl = getPage().url();
+                }
+                if (currentUrl.contains("/dashboard/index")) {
+                    adminPage.navigateFromMenu();
+                } else {
+                    adminPage.navigateDirectly();
+                }
+                assertAdminUsersPageReady(NAV_TIMEOUT_MS);
+                onFreshAdminPage = true;
+                return;
+            } catch (RuntimeException | AssertionError e) {
+                if (attempt == maxAttempts) {
+                    throw e;
+                }
+                getPage().waitForTimeout(1000);
+            }
+        }
     }
 
     @BeforeMethod(alwaysRun = true)
@@ -137,9 +189,25 @@ public class AdminTest {
             onFreshAdminPage = false;
             return;
         }
-        adminPage.dismissToasts();
-        adminPage.navigateDirectly();
-        assertAdminUsersPageReady();
+        int maxAttempts = 2;
+        for (int attempt = 1; attempt <= maxAttempts; attempt++) {
+            try {
+                adminPage.dismissToasts();
+                adminPage.navigateDirectly();
+                // Automatically re-authenticate if the OrangeHRM demo session expired mid-suite
+                if (getPage().url().contains("/auth/login")) {
+                    loginToDashboard();
+                    adminPage.navigateDirectly();
+                }
+                assertAdminUsersPageReady(NAV_TIMEOUT_MS);
+                return;
+            } catch (RuntimeException | AssertionError e) {
+                if (attempt == maxAttempts) {
+                    throw e;
+                }
+                getPage().waitForTimeout(1000);
+            }
+        }
     }
 
     @AfterClass(alwaysRun = true)
@@ -151,21 +219,22 @@ public class AdminTest {
     // 1. User Management (Tests 1 - 8)
     // =========================================================================
 
-    @Test(priority = 1, description = "User Management: Valid username search returns single Admin record")
+    @Test(priority = 1, description = "TC_ADMIN_001: User Management: Valid username search returns single Admin record")
     public void searchValidUsername() {
         adminPage.searchByUsername(DEFAULT_USERNAME);
 
         assertThat(adminPage.getRecordsFoundLabel()).hasText(Pattern.compile("\\(1\\) Record(s)? Found"), hasTextWait());
-        assertThat(adminPage.getTableRows()).hasCount(1);
+        assertThat(adminPage.getTableRows()).hasCount(1,
+                new LocatorAssertions.HasCountOptions().setTimeout(DEFAULT_TIMEOUT_MS));
         assertThat(adminPage.getUserRowByUsername(DEFAULT_USERNAME)).isVisible(visibleWait());
     }
 
-    @Test(priority = 2, description = "User Management: User Role filter returns only matching Admin or ESS rows")
+    @Test(priority = 2, description = "TC_ADMIN_002: User Management: User Role filter returns only matching Admin or ESS rows")
     public void filterByUserRole() {
         adminPage.selectUserRole("Admin");
         adminPage.clickSearch();
         assertThat(adminPage.getTableRows().first()).isVisible(visibleWait());
-        List<String> adminRoles = adminPage.getColumnValues(2);
+        List<String> adminRoles = waitForColumnValuesMatch(2, "Admin");
         Assert.assertFalse(adminRoles.isEmpty(), "Expected at least one Admin row");
         Assert.assertTrue(adminRoles.stream().allMatch("Admin"::equals),
                 "Expected all rows to have role 'Admin', got: " + adminRoles);
@@ -175,18 +244,18 @@ public class AdminTest {
         adminPage.clickSearch();
         String countText = adminPage.getRecordsFoundLabel().innerText().trim();
         if (!countText.contains("No Records Found")) {
-            List<String> essRoles = adminPage.getColumnValues(2);
+            List<String> essRoles = waitForColumnValuesMatch(2, "ESS");
             Assert.assertTrue(essRoles.stream().allMatch("ESS"::equals),
                     "Expected all rows to have role 'ESS', got: " + essRoles);
         }
     }
 
-    @Test(priority = 3, description = "User Management: Status filter returns only matching Enabled or Disabled rows")
+    @Test(priority = 3, description = "TC_ADMIN_003: User Management: Status filter returns only matching Enabled or Disabled rows")
     public void filterByStatus() {
         adminPage.selectStatus("Enabled");
         adminPage.clickSearch();
         assertThat(adminPage.getTableRows().first()).isVisible(visibleWait());
-        List<String> enabledStatuses = adminPage.getColumnValues(4);
+        List<String> enabledStatuses = waitForColumnValuesMatch(4, "Enabled");
         Assert.assertFalse(enabledStatuses.isEmpty(), "Expected at least one Enabled user");
         Assert.assertTrue(enabledStatuses.stream().allMatch("Enabled"::equals),
                 "Expected all rows to have status 'Enabled', got: " + enabledStatuses);
@@ -195,7 +264,7 @@ public class AdminTest {
         adminPage.selectStatus("Disabled");
         adminPage.clickSearch();
         if (adminPage.getRecordsFoundCount() > 0) {
-            List<String> disabledStatuses = adminPage.getColumnValues(4);
+            List<String> disabledStatuses = waitForColumnValuesMatch(4, "Disabled");
             Assert.assertTrue(disabledStatuses.stream().allMatch("Disabled"::equals),
                     "Expected all rows to have status 'Disabled', got: " + disabledStatuses);
         } else {
@@ -203,7 +272,7 @@ public class AdminTest {
         }
     }
 
-    @Test(priority = 4, description = "User Management: Reset button clears filters and reloads unfiltered user list")
+    @Test(priority = 4, description = "TC_ADMIN_004: User Management: Reset button clears filters and reloads unfiltered user list")
     public void resetFilterClearsSearchFields() {
         adminPage.enterUsername("tempFilterCheck");
         adminPage.selectUserRole("ESS");
@@ -218,12 +287,13 @@ public class AdminTest {
         assertThat(adminPage.getUsernameInput()).hasValue("", hasValueWait());
         assertThat(adminPage.getUserRoleDropdown()).hasText("-- Select --", hasTextWait());
         assertThat(adminPage.getStatusDropdown()).hasText("-- Select --", hasTextWait());
+        assertThat(adminPage.getRecordsFoundLabel()).hasText(Pattern.compile("\\(\\d+\\) Record(s)? Found"), hasTextWait());
         Assert.assertTrue(adminPage.getRecordsFoundCount() > 0,
                 "Expected full user list to reload after Reset");
         assertThat(adminPage.getUserRowByUsername(DEFAULT_USERNAME)).isVisible(visibleWait());
     }
 
-    @Test(priority = 5, description = "User Management: Empty form shows Required errors and duplicate username shows Already exists")
+    @Test(priority = 5, description = "TC_ADMIN_005: User Management: Empty form shows Required errors and duplicate username shows Already exists")
     public void addUserEmptyAndDuplicateValidation() {
         adminPage.clickAdd();
         assertThat(getPage()).hasURL(Pattern.compile(".*/admin/saveSystemUser"), urlWait());
@@ -240,7 +310,7 @@ public class AdminTest {
         assertThat(getPage()).hasURL(Pattern.compile(".*/admin/viewSystemUsers"), urlWait());
     }
 
-    @Test(priority = 6, description = "User Management: Short, no-number, and mismatched passwords show validation errors")
+    @Test(priority = 6, description = "TC_ADMIN_006: User Management: Short, no-number, and mismatched passwords show validation errors")
     public void addUserPasswordValidation() {
         adminPage.clickAdd();
         assertThat(getPage()).hasURL(Pattern.compile(".*/admin/saveSystemUser"), urlWait());
@@ -260,7 +330,7 @@ public class AdminTest {
         assertThat(getPage()).hasURL(Pattern.compile(".*/admin/viewSystemUsers"), urlWait());
     }
 
-    @Test(priority = 7, description = "User Management: Full CRUD lifecycle (Add -> Search -> Edit Role -> Delete)")
+    @Test(priority = 7, description = "TC_ADMIN_007: User Management: Full CRUD lifecycle (Add -> Search -> Edit Role -> Delete)")
     public void addEditSearchAndDeleteUserLifecycle() {
         String username = "auto_um_" + uniqueId();
         boolean deleted = false;
@@ -285,7 +355,7 @@ public class AdminTest {
             adminPage.searchByUsername(username);
             Locator updatedRow = adminPage.getUserRowByUsername(username);
             assertThat(updatedRow).isVisible(visibleWait());
-            Assert.assertEquals(adminPage.getCellText(updatedRow, 2), "Admin");
+            assertThat(updatedRow.locator(".oxd-table-cell").nth(2)).hasText("Admin", hasTextWait());
 
             adminPage.deleteUserByUsername(username);
             assertThat(adminPage.getToastMessage("Successfully Deleted")).isVisible(visibleWait());
@@ -302,7 +372,7 @@ public class AdminTest {
         }
     }
 
-    @Test(priority = 8, description = "User Management (Security): Logged-in primary Admin account cannot be deleted")
+    @Test(priority = 8, description = "TC_ADMIN_008: User Management (Security): Logged-in primary Admin account cannot be deleted")
     public void selfDeletePrimaryAdminIsProtected() {
         adminPage.searchByUsername(DEFAULT_USERNAME);
         Locator adminRow = adminPage.getUserRowByUsername(DEFAULT_USERNAME);
@@ -312,10 +382,13 @@ public class AdminTest {
         if (trashBtn.count() > 0 && trashBtn.isVisible() && trashBtn.isEnabled()) {
             adminPage.dismissToasts();
             trashBtn.click();
-            if (adminPage.getDeleteDialog().isVisible()) {
+            Locator cannotDeleteToast = adminPage.getToastMessage("Cannot be deleted");
+            Locator dialog = adminPage.getDeleteDialog();
+            cannotDeleteToast.or(dialog).first().waitFor(new Locator.WaitForOptions().setTimeout(DEFAULT_TIMEOUT_MS));
+            if (dialog.isVisible()) {
                 adminPage.clickConfirmDelete();
             }
-            assertThat(adminPage.getToastMessage("Cannot be deleted")).isVisible(visibleWait());
+            assertThat(cannotDeleteToast).isVisible(visibleWait());
         }
 
         adminPage.navigateDirectly();
@@ -327,11 +400,12 @@ public class AdminTest {
     // 2. Job (Tests 9 - 11)
     // =========================================================================
 
-    @Test(priority = 9, description = "Job: Add, edit (after hydration), verify, and delete Job Title")
+    @Test(priority = 9, description = "TC_ADMIN_009: Job: Add, edit (after hydration), verify, and delete Job Title")
     public void manageJobTitleAddEditDelete() {
         String id = uniqueId();
         String jobTitle = "AutoJob_" + id;
         String jobTitleEdited = "AutoJobEdit_" + id;
+        boolean deleted = false;
         try {
             adminPage.openTopbarDropdownOption("Job", "Job Titles");
             assertThat(getPage()).hasURL(Pattern.compile(".*/admin/viewJobTitleList"), urlWait());
@@ -357,16 +431,20 @@ public class AdminTest {
             adminPage.dismissToasts();
             adminPage.deleteRowByName(jobTitleEdited);
             assertThat(adminPage.getToastMessage("Successfully Deleted")).isVisible(visibleWait());
+            deleted = true;
             adminPage.waitForLoaderToDisappear();
         } finally {
-            deleteRowByNameSafely(AdminPage.JOB_TITLES_PATH, jobTitleEdited);
-            deleteRowByNameSafely(AdminPage.JOB_TITLES_PATH, jobTitle);
+            if (!deleted) {
+                deleteRowByNameSafely(AdminPage.JOB_TITLES_PATH, jobTitleEdited);
+                deleteRowByNameSafely(AdminPage.JOB_TITLES_PATH, jobTitle);
+            }
         }
     }
 
-    @Test(priority = 10, description = "Job: Add Pay Grade, verify in Pay Grades list, and delete")
+    @Test(priority = 10, description = "TC_ADMIN_010: Job: Add Pay Grade, verify in Pay Grades list, and delete")
     public void managePayGradeAddAndDelete() {
         String payGrade = "AutoGrade_" + uniqueId();
+        boolean deleted = false;
         try {
             adminPage.openTopbarDropdownOption("Job", "Pay Grades");
             assertThat(getPage()).hasURL(Pattern.compile(".*/admin/viewPayGrades"), urlWait());
@@ -383,17 +461,21 @@ public class AdminTest {
             adminPage.dismissToasts();
             adminPage.deleteRowByName(payGrade);
             assertThat(adminPage.getToastMessage("Successfully Deleted")).isVisible(visibleWait());
+            deleted = true;
             adminPage.waitForLoaderToDisappear();
         } finally {
-            deleteRowByNameSafely(AdminPage.PAY_GRADES_PATH, payGrade);
+            if (!deleted) {
+                deleteRowByNameSafely(AdminPage.PAY_GRADES_PATH, payGrade);
+            }
         }
     }
 
-    @Test(priority = 11, description = "Job: Add, edit (after hydration), verify, and delete Employment Status")
+    @Test(priority = 11, description = "TC_ADMIN_011: Job: Add, edit (after hydration), verify, and delete Employment Status")
     public void manageEmploymentStatusAddEditDelete() {
         String id = uniqueId();
         String empStatus = "AutoStatus_" + id;
         String empStatusEdited = "AutoStatusEdit_" + id;
+        boolean deleted = false;
         try {
             adminPage.openTopbarDropdownOption("Job", "Employment Status");
             assertThat(getPage()).hasURL(Pattern.compile(".*/admin/employmentStatus"), urlWait());
@@ -419,10 +501,13 @@ public class AdminTest {
             adminPage.dismissToasts();
             adminPage.deleteRowByName(empStatusEdited);
             assertThat(adminPage.getToastMessage("Successfully Deleted")).isVisible(visibleWait());
+            deleted = true;
             adminPage.waitForLoaderToDisappear();
         } finally {
-            deleteRowByNameSafely(AdminPage.EMPLOYMENT_STATUS_PATH, empStatusEdited);
-            deleteRowByNameSafely(AdminPage.EMPLOYMENT_STATUS_PATH, empStatus);
+            if (!deleted) {
+                deleteRowByNameSafely(AdminPage.EMPLOYMENT_STATUS_PATH, empStatusEdited);
+                deleteRowByNameSafely(AdminPage.EMPLOYMENT_STATUS_PATH, empStatus);
+            }
         }
     }
 
@@ -430,7 +515,7 @@ public class AdminTest {
     // 3. Organization (Tests 12 - 13)
     // =========================================================================
 
-    @Test(priority = 12, description = "Organization: General Information enforces mandatory Organization Name validation")
+    @Test(priority = 12, description = "TC_ADMIN_012: Organization: General Information enforces mandatory Organization Name validation")
     public void organizationGeneralInfoValidation() {
         adminPage.openTopbarDropdownOption("Organization", "General Information");
         assertThat(getPage()).hasURL(Pattern.compile(".*/admin/viewOrganizationGeneralInformation"), urlWait());
@@ -451,9 +536,10 @@ public class AdminTest {
         assertThat(adminPage.getRequiredFieldErrors().first()).isVisible(visibleWait());
     }
 
-    @Test(priority = 13, description = "Organization: Locations mandatory validation, add, reload persistence, search, and delete")
+    @Test(priority = 13, description = "TC_ADMIN_013: Organization: Locations mandatory validation, add, reload persistence, search, and delete")
     public void manageLocationsAddSearchAndDelete() {
         String locationName = "AutoLoc_" + uniqueId();
+        boolean deleted = false;
         try {
             adminPage.openTopbarDropdownOption("Organization", "Locations");
             assertThat(getPage()).hasURL(Pattern.compile(".*/admin/viewLocations"), urlWait());
@@ -479,9 +565,12 @@ public class AdminTest {
 
             adminPage.deleteRowByName(locationName);
             assertThat(adminPage.getToastMessage("Successfully Deleted")).isVisible(visibleWait());
+            deleted = true;
             adminPage.waitForLoaderToDisappear();
         } finally {
-            deleteRowByNameSafely(AdminPage.LOCATIONS_PATH, locationName);
+            if (!deleted) {
+                deleteRowByNameSafely(AdminPage.LOCATIONS_PATH, locationName);
+            }
         }
     }
 
@@ -489,9 +578,10 @@ public class AdminTest {
     // 4. Qualifications (Tests 14 - 15)
     // =========================================================================
 
-    @Test(priority = 14, description = "Qualifications: Add Skill, reject duplicate name, and delete")
+    @Test(priority = 14, description = "TC_ADMIN_014: Qualifications: Add Skill, reject duplicate name, and delete")
     public void manageSkillsAddDuplicateAndDelete() {
         String skillName = "AutoSkill_" + uniqueId();
+        boolean deleted = false;
         try {
             adminPage.openTopbarDropdownOption("Qualifications", "Skills");
             assertThat(getPage()).hasURL(Pattern.compile(".*/admin/viewSkills"), urlWait());
@@ -515,15 +605,19 @@ public class AdminTest {
             adminPage.dismissToasts();
             adminPage.deleteRowByName(skillName);
             assertThat(adminPage.getToastMessage("Successfully Deleted")).isVisible(visibleWait());
+            deleted = true;
             adminPage.waitForLoaderToDisappear();
         } finally {
-            deleteRowByNameSafely(AdminPage.SKILLS_PATH, skillName);
+            if (!deleted) {
+                deleteRowByNameSafely(AdminPage.SKILLS_PATH, skillName);
+            }
         }
     }
 
-    @Test(priority = 15, description = "Qualifications: Add Education Level, reject duplicate, and delete")
+    @Test(priority = 15, description = "TC_ADMIN_015: Qualifications: Add Education Level, reject duplicate, and delete")
     public void manageEducationAddDuplicateAndDelete() {
         String eduLevel = "AutoEdu_" + uniqueId();
+        boolean deleted = false;
         try {
             adminPage.openTopbarDropdownOption("Qualifications", "Education");
             assertThat(getPage()).hasURL(Pattern.compile(".*/admin/viewEducation"), urlWait());
@@ -547,9 +641,12 @@ public class AdminTest {
             adminPage.dismissToasts();
             adminPage.deleteRowByName(eduLevel);
             assertThat(adminPage.getToastMessage("Successfully Deleted")).isVisible(visibleWait());
+            deleted = true;
             adminPage.waitForLoaderToDisappear();
         } finally {
-            deleteRowByNameSafely(AdminPage.EDUCATION_PATH, eduLevel);
+            if (!deleted) {
+                deleteRowByNameSafely(AdminPage.EDUCATION_PATH, eduLevel);
+            }
         }
     }
 
@@ -557,9 +654,10 @@ public class AdminTest {
     // 5. Nationalities (Tests 16 - 17)
     // =========================================================================
 
-    @Test(priority = 16, description = "Nationalities: Add nationality, verify alphabetical order on page 1, and delete")
+    @Test(priority = 16, description = "TC_ADMIN_016: Nationalities: Add nationality, verify alphabetical order on page 1, and delete")
     public void manageNationalitiesAddSortAndDelete() {
         String natName = "AaaAutoNat_" + uniqueId();
+        boolean deleted = false;
         try {
             adminPage.openTopbarLink("Nationalities");
             assertThat(getPage()).hasURL(Pattern.compile(".*/admin/nationality"), urlWait());
@@ -590,13 +688,16 @@ public class AdminTest {
             adminPage.dismissToasts();
             adminPage.deleteRowByName(natName);
             assertThat(adminPage.getToastMessage("Successfully Deleted")).isVisible(visibleWait());
+            deleted = true;
             adminPage.waitForLoaderToDisappear();
         } finally {
-            deleteRowByNameSafely(AdminPage.NATIONALITIES_PATH, natName);
+            if (!deleted) {
+                deleteRowByNameSafely(AdminPage.NATIONALITIES_PATH, natName);
+            }
         }
     }
 
-    @Test(priority = 17, description = "Nationalities: Entering an existing nationality shows 'Already exists'")
+    @Test(priority = 17, description = "TC_ADMIN_017: Nationalities: Entering an existing nationality shows 'Already exists'")
     public void nationalityDuplicateShowsError() {
         adminPage.openTopbarLink("Nationalities");
         assertThat(getPage()).hasURL(Pattern.compile(".*/admin/nationality"), urlWait());
@@ -616,7 +717,7 @@ public class AdminTest {
     // 6. Corporate Branding (Test 18)
     // =========================================================================
 
-    @Test(priority = 18, description = "Corporate Branding: Controls render and oversized image (>1MB) is rejected")
+    @Test(priority = 18, description = "TC_ADMIN_018: Corporate Branding: Controls render and oversized image (>1MB) is rejected")
     public void corporateBrandingControlsAndOversizedFileValidation() throws IOException {
         Path oversizedPng = Files.createTempFile("oversized_branding_", ".png");
         try {
